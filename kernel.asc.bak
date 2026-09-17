@@ -1,0 +1,1664 @@
+#include <cstdint>
+#include "kernel_operator.h"
+
+using namespace AscendC;
+
+// ============================================================
+// AddRmsNormBias
+//
+// Step 1:
+//      y = x + residual
+//
+// Step 2:
+//      invRms = rsqrt(mean(y^2) + epsilon)
+//      z = y * invRms * gamma
+//
+// Step 3:
+//      out = z + bias
+//
+// dtype:
+//      0 : float32
+//      1 : float16
+//      2 : bfloat16
+// ============================================================
+
+constexpr int64_t MAX_CHUNK = 4096;
+
+
+// ============================================================
+// dtype helper
+// ============================================================
+
+template <typename T>
+struct IsFp32 {
+    static constexpr bool value = false;
+};
+
+template <>
+struct IsFp32<float> {
+    static constexpr bool value = true;
+};
+
+
+// ============================================================
+// Kernel implementation
+// ============================================================
+
+template <typename T>
+class KernelAddRmsNormBias {
+public:
+
+    __aicore__ inline KernelAddRmsNormBias(
+        TPipe* pipe)
+        : pipe_(pipe)
+    {
+    }
+
+
+    // ========================================================
+    // Init
+    // ========================================================
+
+    __aicore__ inline void Init(
+        GM_ADDR x,
+        GM_ADDR residual,
+        GM_ADDR gamma,
+        GM_ADDR bias,
+        GM_ADDR output,
+        int64_t totalRows,
+        int64_t d,
+        int64_t rowsPerCore,
+        int64_t chunk,
+        float epsilon)
+    {
+        totalRows_ = totalRows;
+        d_ = d;
+        chunk_ = chunk;
+        epsilon_ = epsilon;
+
+        const int64_t coreId =
+            static_cast<int64_t>(
+                GetBlockIdx());
+
+        rowBegin_ =
+            coreId * rowsPerCore;
+
+        rowEnd_ =
+            rowBegin_ + rowsPerCore;
+
+        if (rowBegin_ > totalRows_) {
+            rowBegin_ = totalRows_;
+        }
+
+        if (rowEnd_ > totalRows_) {
+            rowEnd_ = totalRows_;
+        }
+
+
+        // ====================================================
+        // Global Tensor
+        // ====================================================
+
+        xGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(x),
+            totalRows_ * d_);
+
+        residualGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(residual),
+            totalRows_ * d_);
+
+        gammaGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(gamma),
+            d_);
+
+        biasGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(bias),
+            d_);
+
+        outputGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(output),
+            totalRows_ * d_);
+
+
+        // ====================================================
+        // UB
+        //
+        // T buffers:
+        //
+        //     x
+        //     residual
+        //     parameter
+        //     temp/output
+        //
+        // FP32 buffers:
+        //
+        //     f0
+        //     f1
+        // ====================================================
+
+        const uint32_t tBytes =
+            static_cast<uint32_t>(
+                chunk_ * sizeof(T));
+
+        const uint32_t fBytes =
+            static_cast<uint32_t>(
+                chunk_ * sizeof(float));
+
+
+        pipe_->InitBuffer(
+            xBuf_,
+            tBytes);
+
+        pipe_->InitBuffer(
+            resBuf_,
+            tBytes);
+
+        pipe_->InitBuffer(
+            paramBuf_,
+            tBytes);
+
+        pipe_->InitBuffer(
+            outBuf_,
+            tBytes);
+
+        pipe_->InitBuffer(
+            f0Buf_,
+            fBytes);
+
+        pipe_->InitBuffer(
+            f1Buf_,
+            fBytes);
+    }
+
+
+    // ========================================================
+    // Process
+    // ========================================================
+
+    __aicore__ inline void Process()
+    {
+        for (int64_t row = rowBegin_;
+             row < rowEnd_;
+             ++row) {
+
+            if (d_ <= MAX_CHUNK) {
+
+                ProcessSmallRow(row);
+
+            } else {
+
+                ProcessLargeRow(row);
+            }
+        }
+    }
+
+
+private:
+
+    // ========================================================
+    // GM -> UB
+    //
+    // 使用 DataCopyPad 处理：
+    //
+    //     D 非 32 Byte 对齐
+    //
+    // CANN 9.0:
+    //
+    // DataCopyExtParams:
+    //     count
+    //     blockLen
+    //     srcStride
+    //     dstStride
+    //     rsv
+    //
+    // 共 5 个参数
+    // ========================================================
+
+    __aicore__ inline void Load(
+        LocalTensor<T>& dst,
+        GlobalTensor<T>& src,
+        int64_t offset,
+        uint32_t n)
+    {
+        const uint32_t bytes =
+            n *
+            static_cast<uint32_t>(
+                sizeof(T));
+
+        DataCopyExtParams copyParams {
+            1,
+            bytes,
+            0,
+            0,
+            0
+        };
+
+        DataCopyPadExtParams<T> padParams {
+            false,
+            0,
+            0,
+            static_cast<T>(0)
+        };
+
+        DataCopyPad(
+            dst,
+            src[offset],
+            copyParams,
+            padParams);
+    }
+
+
+    // ========================================================
+    // UB -> GM
+    // ========================================================
+
+    __aicore__ inline void Store(
+        int64_t offset,
+        LocalTensor<T>& src,
+        uint32_t n)
+    {
+        const uint32_t bytes =
+            n *
+            static_cast<uint32_t>(
+                sizeof(T));
+
+        DataCopyExtParams copyParams {
+            1,
+            bytes,
+            0,
+            0,
+            0
+        };
+
+        DataCopyPad(
+            outputGm_[offset],
+            src,
+            copyParams);
+    }
+
+
+    // ========================================================
+    // FP32 UB -> GM
+    //
+    // 专门用于 float32 输出。
+    // ========================================================
+
+    __aicore__ inline void StoreFloat(
+        int64_t offset,
+        LocalTensor<float>& src,
+        uint32_t n)
+    {
+        const uint32_t bytes =
+            n *
+            static_cast<uint32_t>(
+                sizeof(float));
+
+        DataCopyExtParams copyParams {
+            1,
+            bytes,
+            0,
+            0,
+            0
+        };
+
+        DataCopyPad(
+            outputGm_[offset],
+            src,
+            copyParams);
+    }
+
+
+    // ========================================================
+    // y = x + residual
+    //
+    // 对 FP16/BF16：
+    //
+    //     x(T)
+    //       ↓
+    //     FP32
+    //
+    //     residual(T)
+    //       ↓
+    //     FP32
+    //
+    //     FP32 Add
+    //       ↓
+    //     Cast T
+    //       ↓
+    //     Cast FP32
+    //
+    // 为什么要 T -> FP32？
+    //
+    // PyTorch:
+    //
+    //     y = x + residual
+    //
+    // 得到的 y dtype 仍然是输入 dtype。
+    //
+    // 所以这里让 RMSNorm 使用已经舍入到输入 dtype 的 y，
+    // 更接近参考实现。
+    //
+    // yRound 使用 outBuf。
+    // ========================================================
+
+    __aicore__ inline void MakeY(
+        LocalTensor<float>& y,
+        LocalTensor<float>& tmp,
+        LocalTensor<T>& x,
+        LocalTensor<T>& residual,
+        LocalTensor<T>& yRound,
+        uint32_t n)
+    {
+        if constexpr (IsFp32<T>::value) {
+
+            Add(
+                y,
+                x,
+                residual,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+        } else {
+
+            // x -> FP32
+            Cast<float, T>(
+                y,
+                x,
+                RoundMode::CAST_NONE,
+                n);
+
+            // residual -> FP32
+            Cast<float, T>(
+                tmp,
+                residual,
+                RoundMode::CAST_NONE,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+            // FP32 add
+            Add(
+                y,
+                y,
+                tmp,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+            // 模拟 torch.add 输出 dtype
+            Cast<T, float>(
+                yRound,
+                y,
+                RoundMode::CAST_ROUND,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+            // 后续 RMS 使用舍入后的 y
+            Cast<float, T>(
+                y,
+                yRound,
+                RoundMode::CAST_NONE,
+                n);
+
+            PipeBarrier<PIPE_V>();
+        }
+    }
+
+
+    // ========================================================
+    // Next Power of 2
+    // ========================================================
+
+    __aicore__ inline uint32_t NextPow2(
+        uint32_t n)
+    {
+        uint32_t value = 1;
+
+        while (value < n) {
+            value <<= 1;
+        }
+
+        return value;
+    }
+
+
+    // ========================================================
+    // Tree reduction
+    //
+    // 非常重要：
+    //
+    // FP32:
+    //
+    //      8 float = 32 Byte
+    //
+    // Ascend Vector 指令的 LocalTensor 起始地址需要满足
+    // 对齐要求。
+    //
+    // 因此只进行：
+    //
+    //      step >= 8
+    //
+    // 的 Vector Add。
+    //
+    // 不再执行：
+    //
+    //      x[4]
+    //      x[2]
+    //      x[1]
+    //
+    // 因为这些地址分别只有：
+    //
+    //      16B
+    //       8B
+    //       4B
+    //
+    // offset。
+    //
+    // 最后的 8 个值使用 scalar GetValue 累加。
+    // ========================================================
+
+    __aicore__ inline float TreeSum(
+        LocalTensor<float>& x,
+        uint32_t len)
+    {
+        // 本题 D >= 64，
+        // 正常不会走这里。
+        if (len <= 8) {
+
+            float sum = 0.0f;
+
+            for (uint32_t i = 0;
+                 i < len;
+                 ++i) {
+
+                sum +=
+                    x.GetValue(i);
+            }
+
+            return sum;
+        }
+
+
+        uint32_t step =
+            len >> 1;
+
+
+        // ====================================================
+        // Vector reduction
+        //
+        // 最小 step = 8
+        // ====================================================
+
+        while (step >= 8) {
+
+            Add(
+                x,
+                x,
+                x[step],
+                step);
+
+            PipeBarrier<PIPE_V>();
+
+            step >>= 1;
+        }
+
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 此时前 8 个 float 保存了 8 个 partial sums
+        // ====================================================
+
+        float sum = 0.0f;
+
+        sum += x.GetValue(0);
+        sum += x.GetValue(1);
+        sum += x.GetValue(2);
+        sum += x.GetValue(3);
+        sum += x.GetValue(4);
+        sum += x.GetValue(5);
+        sum += x.GetValue(6);
+        sum += x.GetValue(7);
+
+        return sum;
+    }
+
+
+    // ========================================================
+    // invRms
+    //
+    // 不能在 AI Core 中使用：
+    //
+    //      sqrtf()
+    //
+    // 使用 Ascend C Rsqrt：
+    //
+    //      invRms =
+    //
+    //      1 / sqrt(
+    //          sqSum / D
+    //          + epsilon
+    //      )
+    //
+    // ========================================================
+
+    __aicore__ inline float CalcInvRms(
+        LocalTensor<float>& tmp,
+        float sqSum)
+    {
+        const float value =
+            sqSum /
+            static_cast<float>(d_) +
+            epsilon_;
+
+
+        // scalar -> UB
+        Duplicate(
+            tmp,
+            value,
+            1);
+
+        PipeBarrier<PIPE_V>();
+
+
+        // 1 / sqrt(x)
+        Rsqrt(
+            tmp,
+            tmp,
+            1);
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        return tmp.GetValue(0);
+    }
+
+
+    // ========================================================
+    // SMALL D
+    //
+    // D <= 4096
+    //
+    // 一整行在 UB 中完成。
+    // ========================================================
+
+    __aicore__ inline void ProcessSmallRow(
+        int64_t row)
+    {
+        LocalTensor<T> x =
+            xBuf_.template Get<T>();
+
+        LocalTensor<T> residual =
+            resBuf_.template Get<T>();
+
+        LocalTensor<T> param =
+            paramBuf_.template Get<T>();
+
+        LocalTensor<T> out =
+            outBuf_.template Get<T>();
+
+        LocalTensor<float> y =
+            f0Buf_.template Get<float>();
+
+        LocalTensor<float> tmp =
+            f1Buf_.template Get<float>();
+
+
+        const uint32_t n =
+            static_cast<uint32_t>(
+                d_);
+
+        const int64_t offset =
+            row * d_;
+
+
+        // ====================================================
+        // 1. Load x / residual
+        // ====================================================
+
+        Load(
+            x,
+            xGm_,
+            offset,
+            n);
+
+        Load(
+            residual,
+            residualGm_,
+            offset,
+            n);
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 2. y = x + residual
+        // ====================================================
+
+        MakeY(
+            y,
+            tmp,
+            x,
+            residual,
+            out,
+            n);
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 3.
+        //
+        // tmp = 0
+        //
+        // 注意：
+        //
+        // 不再：
+        //
+        //     Duplicate(tmp[n], ...)
+        //
+        // 因为 tmp[n] 可能不是 32B 对齐地址。
+        //
+        // 从 tmp 基地址清零整个 chunk。
+        // ====================================================
+
+        Duplicate(
+            tmp,
+            0.0f,
+            static_cast<uint32_t>(
+                chunk_));
+
+        PipeBarrier<PIPE_V>();
+
+
+        // ====================================================
+        // 4. tmp[0:n] = y²
+        // ====================================================
+
+        Mul(
+            tmp,
+            y,
+            y,
+            n);
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 5. sum(y²)
+        // ====================================================
+
+        const float sqSum =
+            TreeSum(
+                tmp,
+                static_cast<uint32_t>(
+                    chunk_));
+
+
+        // ====================================================
+        // 6. inv RMS
+        // ====================================================
+
+        const float invRms =
+            CalcInvRms(
+                tmp,
+                sqSum);
+
+
+        // ====================================================
+        // 7. normalized = y * invRms
+        // ====================================================
+
+        Muls(
+            y,
+            y,
+            invRms,
+            n);
+
+        PipeBarrier<PIPE_V>();
+
+
+        // ====================================================
+        // 8. Load gamma
+        // ====================================================
+
+        Load(
+            param,
+            gammaGm_,
+            0,
+            n);
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 9. * gamma
+        // ====================================================
+
+        if constexpr (IsFp32<T>::value) {
+
+            Mul(
+                y,
+                y,
+                param,
+                n);
+
+        } else {
+
+            Cast<float, T>(
+                tmp,
+                param,
+                RoundMode::CAST_NONE,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+            Mul(
+                y,
+                y,
+                tmp,
+                n);
+        }
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 10.
+        //
+        // RMSNorm 输出 dtype 对齐
+        //
+        // PyTorch:
+        //
+        // rms_norm(...)
+        //
+        // 输出 dtype 和输入一致。
+        //
+        // 所以 FP16/BF16：
+        //
+        //     FP32 normalized
+        //          ↓
+        //          T
+        //          ↓
+        //        FP32
+        //
+        // 然后再进行 bias add。
+        // ====================================================
+
+        if constexpr (!IsFp32<T>::value) {
+
+            Cast<T, float>(
+                out,
+                y,
+                RoundMode::CAST_ROUND,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+            Cast<float, T>(
+                y,
+                out,
+                RoundMode::CAST_NONE,
+                n);
+
+            PipeBarrier<PIPE_V>();
+        }
+
+
+        // ====================================================
+        // 11. Load bias
+        // ====================================================
+
+        Load(
+            param,
+            biasGm_,
+            0,
+            n);
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 12. + bias
+        // ====================================================
+
+        if constexpr (IsFp32<T>::value) {
+
+            Add(
+                y,
+                y,
+                param,
+                n);
+
+        } else {
+
+            Cast<float, T>(
+                tmp,
+                param,
+                RoundMode::CAST_NONE,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+            Add(
+                y,
+                y,
+                tmp,
+                n);
+        }
+
+        PipeBarrier<PIPE_ALL>();
+
+
+        // ====================================================
+        // 13. Store
+        // ====================================================
+
+        if constexpr (IsFp32<T>::value) {
+
+            StoreFloat(
+                offset,
+                y,
+                n);
+
+        } else {
+
+            Cast<T, float>(
+                out,
+                y,
+                RoundMode::CAST_ROUND,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+            Store(
+                offset,
+                out,
+                n);
+        }
+
+
+        PipeBarrier<PIPE_ALL>();
+    }
+
+
+    // ========================================================
+    // LARGE D
+    //
+    // Pass 1:
+    //
+    //     sum((x + residual)^2)
+    //
+    // 每次最多处理 MAX_CHUNK。
+    // ========================================================
+
+    __aicore__ inline float CalcLargeSqSum(
+        int64_t row)
+    {
+        LocalTensor<T> x =
+            xBuf_.template Get<T>();
+
+        LocalTensor<T> residual =
+            resBuf_.template Get<T>();
+
+        LocalTensor<T> yRound =
+            outBuf_.template Get<T>();
+
+        LocalTensor<float> y =
+            f0Buf_.template Get<float>();
+
+        LocalTensor<float> tmp =
+            f1Buf_.template Get<float>();
+
+
+        float sum = 0.0f;
+
+        const int64_t rowOffset =
+            row * d_;
+
+
+        for (int64_t col = 0;
+             col < d_;
+             col += chunk_) {
+
+            const int64_t remain =
+                d_ - col;
+
+            const uint32_t n =
+                static_cast<uint32_t>(
+                    remain < chunk_
+                        ? remain
+                        : chunk_);
+
+
+            // =================================================
+            // 1. Load x / residual
+            // =================================================
+
+            Load(
+                x,
+                xGm_,
+                rowOffset + col,
+                n);
+
+            Load(
+                residual,
+                residualGm_,
+                rowOffset + col,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            // =================================================
+            // 2. y = x + residual
+            // =================================================
+
+            MakeY(
+                y,
+                tmp,
+                x,
+                residual,
+                yRound,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            // =================================================
+            // 3. padding length
+            // =================================================
+
+            const uint32_t padded =
+                NextPow2(n);
+
+
+            // =================================================
+            // 4.
+            //
+            // 整个 padded 区域先清零。
+            //
+            // 不再使用：
+            //
+            //     Duplicate(tmp[n], ...)
+            //
+            // 避免非 32B 对齐地址。
+            // =================================================
+
+            Duplicate(
+                tmp,
+                0.0f,
+                padded);
+
+            PipeBarrier<PIPE_V>();
+
+
+            // =================================================
+            // 5. tmp[0:n] = y²
+            // =================================================
+
+            Mul(
+                tmp,
+                y,
+                y,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            // =================================================
+            // 6. tile reduce
+            // =================================================
+
+            sum +=
+                TreeSum(
+                    tmp,
+                    padded);
+        }
+
+
+        return sum;
+    }
+
+
+    // ========================================================
+    // LARGE D
+    //
+    // Pass 2:
+    //
+    // y
+    //  ↓
+    // * invRms
+    //  ↓
+    // * gamma
+    //  ↓
+    // dtype round
+    //  ↓
+    // + bias
+    //  ↓
+    // output
+    // ========================================================
+
+    __aicore__ inline void NormalizeLargeRow(
+        int64_t row,
+        float invRms)
+    {
+        LocalTensor<T> x =
+            xBuf_.template Get<T>();
+
+        LocalTensor<T> residual =
+            resBuf_.template Get<T>();
+
+        LocalTensor<T> param =
+            paramBuf_.template Get<T>();
+
+        LocalTensor<T> out =
+            outBuf_.template Get<T>();
+
+        LocalTensor<float> y =
+            f0Buf_.template Get<float>();
+
+        LocalTensor<float> tmp =
+            f1Buf_.template Get<float>();
+
+
+        const int64_t rowOffset =
+            row * d_;
+
+
+        for (int64_t col = 0;
+             col < d_;
+             col += chunk_) {
+
+            const int64_t remain =
+                d_ - col;
+
+            const uint32_t n =
+                static_cast<uint32_t>(
+                    remain < chunk_
+                        ? remain
+                        : chunk_);
+
+
+            // =================================================
+            // 1. x + residual
+            // =================================================
+
+            Load(
+                x,
+                xGm_,
+                rowOffset + col,
+                n);
+
+            Load(
+                residual,
+                residualGm_,
+                rowOffset + col,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            MakeY(
+                y,
+                tmp,
+                x,
+                residual,
+                out,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            // =================================================
+            // 2. * invRms
+            // =================================================
+
+            Muls(
+                y,
+                y,
+                invRms,
+                n);
+
+            PipeBarrier<PIPE_V>();
+
+
+            // =================================================
+            // 3. gamma
+            // =================================================
+
+            Load(
+                param,
+                gammaGm_,
+                col,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            if constexpr (IsFp32<T>::value) {
+
+                Mul(
+                    y,
+                    y,
+                    param,
+                    n);
+
+            } else {
+
+                Cast<float, T>(
+                    tmp,
+                    param,
+                    RoundMode::CAST_NONE,
+                    n);
+
+                PipeBarrier<PIPE_V>();
+
+                Mul(
+                    y,
+                    y,
+                    tmp,
+                    n);
+            }
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            // =================================================
+            // 4.
+            //
+            // RMSNorm output dtype round
+            // =================================================
+
+            if constexpr (!IsFp32<T>::value) {
+
+                Cast<T, float>(
+                    out,
+                    y,
+                    RoundMode::CAST_ROUND,
+                    n);
+
+                PipeBarrier<PIPE_V>();
+
+                Cast<float, T>(
+                    y,
+                    out,
+                    RoundMode::CAST_NONE,
+                    n);
+
+                PipeBarrier<PIPE_V>();
+            }
+
+
+            // =================================================
+            // 5. bias
+            // =================================================
+
+            Load(
+                param,
+                biasGm_,
+                col,
+                n);
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            if constexpr (IsFp32<T>::value) {
+
+                Add(
+                    y,
+                    y,
+                    param,
+                    n);
+
+            } else {
+
+                Cast<float, T>(
+                    tmp,
+                    param,
+                    RoundMode::CAST_NONE,
+                    n);
+
+                PipeBarrier<PIPE_V>();
+
+                Add(
+                    y,
+                    y,
+                    tmp,
+                    n);
+            }
+
+            PipeBarrier<PIPE_ALL>();
+
+
+            // =================================================
+            // 6. output
+            // =================================================
+
+            if constexpr (IsFp32<T>::value) {
+
+                StoreFloat(
+                    rowOffset + col,
+                    y,
+                    n);
+
+            } else {
+
+                Cast<T, float>(
+                    out,
+                    y,
+                    RoundMode::CAST_ROUND,
+                    n);
+
+                PipeBarrier<PIPE_ALL>();
+
+                Store(
+                    rowOffset + col,
+                    out,
+                    n);
+            }
+
+
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+
+
+    // ========================================================
+    // LARGE D process
+    // ========================================================
+
+    __aicore__ inline void ProcessLargeRow(
+        int64_t row)
+    {
+        // Pass 1
+        const float sqSum =
+            CalcLargeSqSum(
+                row);
+
+
+        // 临时 FP32 buffer
+        LocalTensor<float> tmp =
+            f1Buf_.template Get<float>();
+
+
+        // inv RMS
+        const float invRms =
+            CalcInvRms(
+                tmp,
+                sqSum);
+
+
+        // Pass 2
+        NormalizeLargeRow(
+            row,
+            invRms);
+    }
+
+
+private:
+
+    // ========================================================
+    // Pipe
+    // ========================================================
+
+    TPipe* pipe_;
+
+
+    // ========================================================
+    // GM
+    // ========================================================
+
+    GlobalTensor<T> xGm_;
+    GlobalTensor<T> residualGm_;
+    GlobalTensor<T> gammaGm_;
+    GlobalTensor<T> biasGm_;
+    GlobalTensor<T> outputGm_;
+
+
+    // ========================================================
+    // UB - T
+    // ========================================================
+
+    TBuf<TPosition::VECCALC> xBuf_;
+    TBuf<TPosition::VECCALC> resBuf_;
+    TBuf<TPosition::VECCALC> paramBuf_;
+    TBuf<TPosition::VECCALC> outBuf_;
+
+
+    // ========================================================
+    // UB - FP32
+    // ========================================================
+
+    TBuf<TPosition::VECCALC> f0Buf_;
+    TBuf<TPosition::VECCALC> f1Buf_;
+
+
+    // ========================================================
+    // Shape
+    // ========================================================
+
+    int64_t totalRows_;
+    int64_t d_;
+    int64_t chunk_;
+
+    int64_t rowBegin_;
+    int64_t rowEnd_;
+
+
+    // ========================================================
+    // Attr
+    // ========================================================
+
+    float epsilon_;
+};
+
+
+// ============================================================
+// Device Kernel
+// ============================================================
+
+extern "C" __global__ __vector__
+void add_rms_norm_bias_custom(
+    GM_ADDR x,
+    GM_ADDR residual,
+    GM_ADDR gamma,
+    GM_ADDR bias,
+    GM_ADDR output,
+    int64_t totalRows,
+    int64_t d,
+    int64_t rowsPerCore,
+    int64_t chunk,
+    int32_t dtype,
+    float epsilon)
+{
+    TPipe pipe;
+
+
+    // ========================================================
+    // FP16
+    // ========================================================
+
+    if (dtype == 1) {
+
+        KernelAddRmsNormBias<half> op(
+            &pipe);
+
+        op.Init(
+            x,
+            residual,
+            gamma,
+            bias,
+            output,
+            totalRows,
+            d,
+            rowsPerCore,
+            chunk,
+            epsilon);
+
+        op.Process();
+    }
+
+
+    // ========================================================
+    // BF16
+    // ========================================================
+
+    else if (dtype == 2) {
+
+        KernelAddRmsNormBias<bfloat16_t> op(
+            &pipe);
+
+        op.Init(
+            x,
+            residual,
+            gamma,
+            bias,
+            output,
+            totalRows,
+            d,
+            rowsPerCore,
+            chunk,
+            epsilon);
+
+        op.Process();
+    }
+
+
+    // ========================================================
+    // FP32
+    // ========================================================
+
+    else {
+
+        KernelAddRmsNormBias<float> op(
+            &pipe);
+
+        op.Init(
+            x,
+            residual,
+            gamma,
+            bias,
+            output,
+            totalRows,
+            d,
+            rowsPerCore,
+            chunk,
+            epsilon);
+
+        op.Process();
+    }
+}
+
+
+// ============================================================
+// Host launch
+//
+// 不要修改此函数的外部接口。
+// ============================================================
+
+extern "C" void run_kernel(
+    GM_ADDR x,
+    const TensorGroupInfo& info_x,
+
+    GM_ADDR residual,
+    const TensorGroupInfo& info_residual,
+
+    GM_ADDR gamma,
+    const TensorGroupInfo& info_gamma,
+
+    GM_ADDR bias,
+    const TensorGroupInfo& info_bias,
+
+    GM_ADDR output,
+    const TensorGroupInfo& info_output,
+
+    int64_t availableCoreNum,
+    aclrtStream stream,
+
+    float epsilon)
+{
+    const TensorInfo& xInfo =
+        info_x.tensors[0];
+
+
+    // ========================================================
+    // Rank
+    // ========================================================
+
+    const int64_t numDims =
+        xInfo.numDims;
+
+    if (numDims < 1) {
+        return;
+    }
+
+
+    // ========================================================
+    // Hidden dimension
+    // ========================================================
+
+    const int64_t d =
+        xInfo.shape[
+            numDims - 1];
+
+    if (d <= 0) {
+        return;
+    }
+
+
+    // ========================================================
+    // Flatten:
+    //
+    // [B,D]
+    //
+    //      rows = B
+    //
+    // [B,S,D]
+    //
+    //      rows = B*S
+    //
+    // [B,S,H,D]
+    //
+    //      rows = B*S*H
+    // ========================================================
+
+    int64_t totalRows = 1;
+
+    for (int64_t i = 0;
+         i < numDims - 1;
+         ++i) {
+
+        totalRows *=
+            xInfo.shape[i];
+    }
+
+
+    if (totalRows <= 0) {
+        return;
+    }
+
+
+    // ========================================================
+    // dtype
+    //
+    // TensorInfo:
+    //
+    // 0 = fp32
+    // 1 = fp16
+    // 2 = bf16
+    // ========================================================
+
+    const int32_t dtype =
+        xInfo.dtype;
+
+
+    if (dtype < 0 ||
+        dtype > 2) {
+
+        return;
+    }
+
+
+    // ========================================================
+    // Block number
+    //
+    // 每一个 Core 负责完整 row。
+    //
+    // 不拆最后一个维度。
+    // ========================================================
+
+    int64_t coreNum =
+        availableCoreNum;
+
+
+    if (coreNum > totalRows) {
+        coreNum = totalRows;
+    }
+
+
+    if (coreNum < 1) {
+        coreNum = 1;
+    }
+
+
+    // ========================================================
+    // Rows / Core
+    // ========================================================
+
+    const int64_t rowsPerCore =
+        (
+            totalRows +
+            coreNum -
+            1
+        ) /
+        coreNum;
+
+
+    // ========================================================
+    // chunk
+    //
+    // SMALL:
+    //
+    // D = 64
+    //      chunk = 64
+    //
+    // D = 192
+    //      chunk = 256
+    //
+    // D = 576
+    //      chunk = 1024
+    //
+    // D = 4096
+    //      chunk = 4096
+    //
+    // LARGE:
+    //
+    // D > 4096
+    //      chunk = 4096
+    // ========================================================
+
+    int64_t chunk = 1;
+
+
+    while (
+        chunk < d &&
+        chunk < MAX_CHUNK) {
+
+        chunk <<= 1;
+    }
+
+
+    if (chunk > MAX_CHUNK) {
+        chunk = MAX_CHUNK;
+    }
+
+
+    // ========================================================
+    // Launch
+    // ========================================================
+
+    const uint32_t blockNum =
+        static_cast<uint32_t>(
+            coreNum);
+
+
+    add_rms_norm_bias_custom
+        <<<blockNum,
+           nullptr,
+           stream>>>(
+            x,
+            residual,
+            gamma,
+            bias,
+            output,
+            totalRows,
+            d,
+            rowsPerCore,
+            chunk,
+            dtype,
+            epsilon);
+}
