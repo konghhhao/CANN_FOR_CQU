@@ -8,16 +8,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OP_NAME="add_rms_norm_bias_custom"
 MODE="smoke"
+BENCH_ROWS=""
+BENCH_D=""
+BENCH_REPEAT="1"
 
 usage() {
     cat <<'EOF'
 Usage: scripts/cannlab_autotest.sh [--check|--build|--smoke|--profile|--all]
+       scripts/cannlab_autotest.sh --bench ROWS D [REPEAT]
+       scripts/cannlab_autotest.sh --bench-profile ROWS D [REPEAT]
 
   --check    Run the host-side numerical/UB/event-contract checks only.
   --build    Configure and build in .cannlab-build without running the operator.
   --smoke    Run checks and the repository's canonical case-0 build/run/verify flow.
   --profile  Run the smoke flow, then profile the case-0 operator with msprof.
   --all      Alias for --profile.
+  --bench    Run an FP16 flattened shape (ROWS, D), validate its result.
+  --bench-profile
+             Run --bench then collect an msprof trace for the same shape.
 
 Environment:
   ASCEND_HOME_PATH       CANN installation (auto-detects the usual CANNLab path).
@@ -28,10 +36,6 @@ Environment:
 EOF
 }
 
-if [[ $# -gt 1 ]]; then
-    usage >&2
-    exit 2
-fi
 if [[ $# -eq 1 ]]; then
     case "$1" in
         --check) MODE="check" ;;
@@ -39,6 +43,30 @@ if [[ $# -eq 1 ]]; then
         --smoke) MODE="smoke" ;;
         --profile|--all) MODE="profile" ;;
         -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+elif [[ $# -ge 1 ]]; then
+    case "$1" in
+        --bench|--bench-profile)
+            if [[ $# -ne 3 && $# -ne 4 ]]; then
+                usage >&2
+                exit 2
+            fi
+            BENCH_ROWS="$2"
+            BENCH_D="$3"
+            BENCH_REPEAT="${4:-1}"
+            if [[ ! "${BENCH_ROWS}" =~ ^[1-9][0-9]*$ ||
+                  ! "${BENCH_D}" =~ ^[1-9][0-9]*$ ||
+                  ! "${BENCH_REPEAT}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "ERROR: ROWS, D and REPEAT must be positive decimal integers." >&2
+                exit 2
+            fi
+            if [[ "$1" == "--bench" ]]; then
+                MODE="bench"
+            else
+                MODE="bench-profile"
+            fi
+            ;;
         *) usage >&2; exit 2 ;;
     esac
 fi
@@ -118,6 +146,29 @@ run_canonical_smoke() {
     bash "${PROJECT_ROOT}/run.sh"
 }
 
+prepare_bench_data() {
+    (
+        cd "${PROJECT_ROOT}/build"
+        python3 "${PROJECT_ROOT}/scripts/gen_data.py" \
+            --rows "${BENCH_ROWS}" --d "${BENCH_D}"
+        rm -f input/*.bin
+        cp input/case0/* input/
+        cp output/golden_case0/* output/
+        find output -name '*.bin' ! -name 'golden_*' -delete 2>/dev/null || true
+    )
+}
+
+run_benchmark() {
+    echo "=== Benchmark: rows=${BENCH_ROWS}, D=${BENCH_D}, repeat=${BENCH_REPEAT} ==="
+    prepare_bench_data
+    (
+        cd "${PROJECT_ROOT}/build"
+        timeout "${CANNLAB_PROFILE_TIMEOUT:-120}" \
+            "./${OP_NAME}" "${BENCH_ROWS}" "${BENCH_D}" "${BENCH_REPEAT}"
+        python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0
+    )
+}
+
 run_profile() {
     local profile_dir="${RUN_DIR}/msprof"
     local timeout_seconds="${CANNLAB_PROFILE_TIMEOUT:-120}"
@@ -130,7 +181,8 @@ run_profile() {
         cd "${PROJECT_ROOT}/build"
         # Prevent a previous output tensor from hiding a failed profiled execution.
         find output -name '*.bin' ! -name 'golden_*' -delete 2>/dev/null || true
-        timeout "${timeout_seconds}" msprof --output="${profile_dir}" "./${OP_NAME}"
+        timeout "${timeout_seconds}" msprof --output="${profile_dir}" \
+            "./${OP_NAME}" "$@"
         python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0
     )
 }
@@ -155,6 +207,17 @@ case "${MODE}" in
         run_contract_checks
         run_canonical_smoke
         run_profile
+        ;;
+    bench)
+        run_contract_checks
+        run_canonical_smoke
+        run_benchmark
+        ;;
+    bench-profile)
+        run_contract_checks
+        run_canonical_smoke
+        run_benchmark
+        run_profile "${BENCH_ROWS}" "${BENCH_D}" "${BENCH_REPEAT}"
         ;;
 esac
 

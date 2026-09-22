@@ -37,6 +37,12 @@ scripts/cannlab_autotest.sh --smoke
 
 # 在 smoke 通过后，额外用 msprof 采集 case-0 性能数据
 scripts/cannlab_autotest.sh --profile
+
+# 覆盖候选的多行、大 D 分支；最后一个参数为重复 launch 次数
+scripts/cannlab_autotest.sh --bench 128 4096 50
+
+# 同时导出该 shape 的 msprof 平均核时延和时间线
+scripts/cannlab_autotest.sh --bench-profile 128 4096 50
 ```
 
 脚本会自动加载 `ASCEND_HOME_PATH`。在当前 CANNLab 环境中，它会优先识别 `/home/developer/Ascend/cann-9.0.0`；也可以显式指定：
@@ -57,6 +63,8 @@ ASCEND_HOME_PATH=/home/developer/Ascend/cann-9.0.0 scripts/cannlab_autotest.sh -
 ```
 
 建议一次只改变一个策略（例如仅改变测试 12 的 dispatch 阈值或流水方案），并保留对应日志目录。性能对比应以同一个 CANNLab 实例、同一提交基线和多次重复的趋势为准；单次微秒级波动不应作为决策依据。
+
+当前候选的输入双缓冲分支只会在低精度、多行且 `2048 <= D <= 8192` 时触发；默认 Case-0 的 `(rows=1, D=64)` 不会进入该路径。优先使用 `--bench-profile` 测量 `128x2048`、`128x4096`、`128x8192`，每项建议至少重复 50 次。`op_statistic_*.csv` 中的 `Avg Time(us)` 是本轮最适合横向比较的数值。
 
 ## 4. 推荐的迭代节奏
 
