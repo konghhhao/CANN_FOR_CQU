@@ -26,7 +26,7 @@ def wide_plan(d, element_bytes):
         if d <= 12288:
             return 2048, True, True
         return (4096 if d <= 24576 else 3072), False, True
-    return (4096, True, True) if d <= 16384 else (3072, True, False)
+    return (4096, True, True) if d <= 16384 else (4096, False, True)
 
 def tiny_path(rows, d, dtype):
     one_row_limit = 4096 if rows < 40 else 1024
