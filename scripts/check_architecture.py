@@ -29,8 +29,7 @@ def wide_plan(d, element_bytes):
     return (4096, True, True) if d <= 16384 else (3072, True, False)
 
 def tiny_path(rows, d, dtype):
-    limit = 6144 if dtype == "fp32" else 8192
-    one_row_limit = limit if rows < 40 else 1024
+    one_row_limit = 4096 if rows < 40 else 1024
     return rows <= 40 and d <= one_row_limit and d % 64 == 0
 
 def sums_for_path(y, dtype):
