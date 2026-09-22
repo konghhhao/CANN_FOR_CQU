@@ -153,9 +153,9 @@ def main():
                     batch = 8192//d
                     capacity = batch*d
                     scalars = (batch+7)//8*8
-                    # For D <= 4096 parameters are expanded once to FP32;
-                    # wider rows retain source dtype to fit the UB budget.
-                    float_params = d <= 4096
+                    # The fastest verified pipeline retains parameters in
+                    # source dtype and converts them per compute tile.
+                    float_params = False
                     pipeline_ub = (4*capacity*element_bytes +
                                    capacity*element_bytes + 2*capacity*4 +
                                    2*d*(4 if float_params else element_bytes) +
