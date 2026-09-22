@@ -34,8 +34,11 @@ run_case() {
         cp input/case0/* input/
         cp output/golden_case0/* output/
         find output -name '*.bin' ! -name 'golden_*' -delete 2>/dev/null || true
-        timeout "${CANNLAB_MATRIX_TIMEOUT:-120}" \
-            "./${OP_NAME}" "${rows}" "${d}" 1 "${dtype}"
+        if ! timeout "${CANNLAB_MATRIX_TIMEOUT:-120}" \
+            "./${OP_NAME}" "${rows}" "${d}" 1 "${dtype}"; then
+            echo "FAILED TO RUN: dtype=${dtype}, rows=${rows}, D=${d}" >&2
+            return 1
+        fi
         python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0 "${dtype}"
     )
 }
@@ -68,19 +71,34 @@ FULL_CASES=(
 )
 
 passed=0
-for spec in "${QUICK_CASES[@]}"; do
+failed=0
+FAILED_CASES=()
+run_and_record() {
+    local spec="$1"
+    local dtype rows d
     read -r dtype rows d <<<"${spec}"
-    run_case "${dtype}" "${rows}" "${d}"
-    passed=$((passed + 1))
+    if run_case "${dtype}" "${rows}" "${d}"; then
+        passed=$((passed + 1))
+    else
+        failed=$((failed + 1))
+        FAILED_CASES+=("${spec}")
+    fi
+}
+
+for spec in "${QUICK_CASES[@]}"; do
+    run_and_record "${spec}"
 done
 
 if [[ "${MODE}" == "--full" ]]; then
     for spec in "${FULL_CASES[@]}"; do
-        read -r dtype rows d <<<"${spec}"
-        run_case "${dtype}" "${rows}" "${d}"
-        passed=$((passed + 1))
+        run_and_record "${spec}"
     done
 fi
 
-echo "=== MATRIX PASSED: ${passed} cases (${MODE}) ==="
+echo "=== MATRIX SUMMARY: passed=${passed}, failed=${failed} (${MODE}) ==="
+if (( failed > 0 )); then
+    printf 'FAILED CASE: %s\n' "${FAILED_CASES[@]}"
+    echo "Artifacts: ${RUN_DIR}"
+    exit 1
+fi
 echo "Artifacts: ${RUN_DIR}"
