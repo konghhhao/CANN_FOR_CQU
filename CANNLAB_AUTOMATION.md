@@ -11,7 +11,7 @@
    cd /mnt/workspace
    git clone <你的 GitCode 仓库地址> addrmsnormbias_problem_1742_template
    cd addrmsnormbias_problem_1742_template
-   chmod +x scripts/cannlab_autotest.sh
+   chmod +x scripts/cannlab_autotest.sh scripts/cannlab_matrix.sh
    ```
 
 3. 每次本地修改后提交并推送；在 CANNLab 内更新到相同提交：
@@ -38,11 +38,19 @@ scripts/cannlab_autotest.sh --smoke
 # 在 smoke 通过后，额外用 msprof 采集 case-0 性能数据
 scripts/cannlab_autotest.sh --profile
 
-# 覆盖候选的多行、大 D 分支；最后一个参数为重复 launch 次数
+# 覆盖候选的多行、大 D 分支；最后两个参数为重复次数和数据类型
 scripts/cannlab_autotest.sh --bench 128 4096 50
+scripts/cannlab_autotest.sh --bench 128 4096 50 bf16
+scripts/cannlab_autotest.sh --bench 128 4096 50 fp32
 
 # 同时导出该 shape 的 msprof 平均核时延和时间线
 scripts/cannlab_autotest.sh --bench-profile 128 4096 50
+
+# 一次构建后连续验证 18 个分支边界案例
+scripts/cannlab_matrix.sh --quick
+
+# 完整验证 47 个案例：三种 dtype、39/40/41 核边界、大 rows 和大 D
+scripts/cannlab_matrix.sh --full
 ```
 
 脚本会自动加载 `ASCEND_HOME_PATH`。在当前 CANNLab 环境中，它会优先识别 `/home/developer/Ascend/cann-9.0.0`；也可以显式指定：
@@ -53,7 +61,7 @@ ASCEND_HOME_PATH=/home/developer/Ascend/cann-9.0.0 scripts/cannlab_autotest.sh -
 
 ## 3. 日志与性能对比
 
-每次执行会生成一个独立目录：
+每次执行会生成一个独立目录。矩阵测试的目录名带 `-matrix` 后缀：
 
 ```text
 .cannlab-runs/YYYYMMDD-HHMMSS/
@@ -64,7 +72,9 @@ ASCEND_HOME_PATH=/home/developer/Ascend/cann-9.0.0 scripts/cannlab_autotest.sh -
 
 建议一次只改变一个策略（例如仅改变测试 12 的 dispatch 阈值或流水方案），并保留对应日志目录。性能对比应以同一个 CANNLab 实例、同一提交基线和多次重复的趋势为准；单次微秒级波动不应作为决策依据。
 
-当前候选的输入双缓冲分支只会在低精度、多行且 `2048 <= D <= 8192` 时触发；默认 Case-0 的 `(rows=1, D=64)` 不会进入该路径。优先使用 `--bench-profile` 测量 `128x2048`、`128x4096`、`128x8192`，每项建议至少重复 50 次。`op_statistic_*.csv` 中的 `Avg Time(us)` 是本轮最适合横向比较的数值。
+当前候选的输入双缓冲分支只会在低精度、多行且 `2048 <= D <= 8192` 时触发；默认 Case-0 的 `(rows=1, D=64)` 不会进入该路径。先运行 `cannlab_matrix.sh --quick` 排除 40 核分界和 dtype 问题，再运行 `--full` 覆盖大规模形状。性能对比优先使用 `--bench-profile` 测量 `128x2048`、`128x4096`、`128x8192`，每项建议至少重复 50 次。`op_statistic_*.csv` 中的 `Avg Time(us)` 是本轮最适合横向比较的数值。
+
+`--bench` 与 `--bench-profile` 的 `DTYPE` 可为 `fp16`、`bf16` 或 `fp32`，省略时保持原来的 FP16 行为。矩阵测试以正确性和边界覆盖为主，不替代 `msprof`；确定所有案例通过后，再对代表性形状做独立性能采集。
 
 ## 4. 推荐的迭代节奏
 

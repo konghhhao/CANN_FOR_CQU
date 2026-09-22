@@ -11,21 +11,23 @@ MODE="smoke"
 BENCH_ROWS=""
 BENCH_D=""
 BENCH_REPEAT="1"
+BENCH_DTYPE="fp16"
 
 usage() {
     cat <<'EOF'
 Usage: scripts/cannlab_autotest.sh [--check|--build|--smoke|--profile|--all]
-       scripts/cannlab_autotest.sh --bench ROWS D [REPEAT]
-       scripts/cannlab_autotest.sh --bench-profile ROWS D [REPEAT]
+       scripts/cannlab_autotest.sh --bench ROWS D [REPEAT [DTYPE]]
+       scripts/cannlab_autotest.sh --bench-profile ROWS D [REPEAT [DTYPE]]
 
   --check    Run the host-side numerical/UB/event-contract checks only.
   --build    Configure and build in .cannlab-build without running the operator.
   --smoke    Run checks and the repository's canonical case-0 build/run/verify flow.
   --profile  Run the smoke flow, then profile the case-0 operator with msprof.
   --all      Alias for --profile.
-  --bench    Run an FP16 flattened shape (ROWS, D), validate its result.
+  --bench    Run a flattened shape (ROWS, D), validate its result.
   --bench-profile
              Run --bench then collect an msprof trace for the same shape.
+  DTYPE      fp16 (default), bf16 or fp32.
 
 Environment:
   ASCEND_HOME_PATH       CANN installation (auto-detects the usual CANNLab path).
@@ -48,19 +50,24 @@ if [[ $# -eq 1 ]]; then
 elif [[ $# -ge 1 ]]; then
     case "$1" in
         --bench|--bench-profile)
-            if [[ $# -ne 3 && $# -ne 4 ]]; then
+            if [[ $# -lt 3 || $# -gt 5 ]]; then
                 usage >&2
                 exit 2
             fi
             BENCH_ROWS="$2"
             BENCH_D="$3"
             BENCH_REPEAT="${4:-1}"
+            BENCH_DTYPE="${5:-fp16}"
             if [[ ! "${BENCH_ROWS}" =~ ^[1-9][0-9]*$ ||
                   ! "${BENCH_D}" =~ ^[1-9][0-9]*$ ||
                   ! "${BENCH_REPEAT}" =~ ^[1-9][0-9]*$ ]]; then
                 echo "ERROR: ROWS, D and REPEAT must be positive decimal integers." >&2
                 exit 2
             fi
+            case "${BENCH_DTYPE}" in
+                fp16|bf16|fp32) ;;
+                *) echo "ERROR: DTYPE must be fp16, bf16 or fp32." >&2; exit 2 ;;
+            esac
             if [[ "$1" == "--bench" ]]; then
                 MODE="bench"
             else
@@ -150,7 +157,7 @@ prepare_bench_data() {
     (
         cd "${PROJECT_ROOT}/build"
         python3 "${PROJECT_ROOT}/scripts/gen_data.py" \
-            --rows "${BENCH_ROWS}" --d "${BENCH_D}"
+            --rows "${BENCH_ROWS}" --d "${BENCH_D}" --dtype "${BENCH_DTYPE}"
         rm -f input/*.bin
         cp input/case0/* input/
         cp output/golden_case0/* output/
@@ -159,13 +166,13 @@ prepare_bench_data() {
 }
 
 run_benchmark() {
-    echo "=== Benchmark: rows=${BENCH_ROWS}, D=${BENCH_D}, repeat=${BENCH_REPEAT} ==="
+    echo "=== Benchmark: dtype=${BENCH_DTYPE}, rows=${BENCH_ROWS}, D=${BENCH_D}, repeat=${BENCH_REPEAT} ==="
     prepare_bench_data
     (
         cd "${PROJECT_ROOT}/build"
         timeout "${CANNLAB_PROFILE_TIMEOUT:-120}" \
-            "./${OP_NAME}" "${BENCH_ROWS}" "${BENCH_D}" "${BENCH_REPEAT}"
-        python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0
+            "./${OP_NAME}" "${BENCH_ROWS}" "${BENCH_D}" "${BENCH_REPEAT}" "${BENCH_DTYPE}"
+        python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0 "${BENCH_DTYPE}"
     )
 }
 
@@ -183,7 +190,7 @@ run_profile() {
         find output -name '*.bin' ! -name 'golden_*' -delete 2>/dev/null || true
         timeout "${timeout_seconds}" msprof --output="${profile_dir}" \
             "./${OP_NAME}" "$@"
-        python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0
+        python3 "${PROJECT_ROOT}/scripts/verify_result.py" 0 "${BENCH_DTYPE}"
     )
 }
 
@@ -217,7 +224,7 @@ case "${MODE}" in
         run_contract_checks
         run_canonical_smoke
         run_benchmark
-        run_profile "${BENCH_ROWS}" "${BENCH_D}" "${BENCH_REPEAT}"
+        run_profile "${BENCH_ROWS}" "${BENCH_D}" "${BENCH_REPEAT}" "${BENCH_DTYPE}"
         ;;
 esac
 

@@ -7,22 +7,12 @@ try:
 except ImportError:
     bfloat16 = None
 
-# Per-case output specs: 1 cases
-# Each spec: (name, dtype, rtol, atol, tol)
-# tol = max fraction of elements allowed to mismatch (0.0 = strict)
-case_output_specs = {
-    0: [
-        ("output", np.float16, 0.001, 0.001, 0.001),
-    ],
+DTYPE_SPECS = {
+    "fp16": (np.float16, 0.001, 0.001, 0.001),
+    "fp32": (np.float32, 0.0001, 0.0001, 0.0001),
 }
-
-if bfloat16 is None:
-    for _cid, _specs in case_output_specs.items():
-        for _name, _dtype, _rtol, _atol, _tol in _specs:
-            if _dtype is None:
-                print(f"ERROR: bfloat16 dtype required for case {_cid} output '{_name}' but ml_dtypes is not installed.")
-                print("Install with: pip install ml_dtypes")
-                sys.exit(1)
+if bfloat16 is not None:
+    DTYPE_SPECS["bf16"] = (bfloat16, 0.001, 0.001, 0.001)
 
 def verify_result(output_path, golden_path, dtype, rtol, atol, tol=0.0):
     output = np.fromfile(output_path, dtype=dtype)
@@ -39,7 +29,9 @@ def verify_result(output_path, golden_path, dtype, rtol, atol, tol=0.0):
 
     missing = total_size - output.size
 
-    if np.issubdtype(dtype, np.integer) or np.issubdtype(dtype, np.bool_):
+    is_bf16 = bfloat16 is not None and dtype == bfloat16
+    if not is_bf16 and (np.issubdtype(dtype, np.integer) or
+                        np.issubdtype(dtype, np.bool_)):
         if missing == 0 and np.array_equal(output, golden):
             print(f"PASSED: {os.path.basename(output_path)} vs {os.path.basename(golden_path)}")
             return True
@@ -56,8 +48,8 @@ def verify_result(output_path, golden_path, dtype, rtol, atol, tol=0.0):
             print(f"  Max diff: {np.max(diff) if diff.size > 0 else 0.0}")
             return False
 
-    cmp_output = output.astype(np.float32) if dtype == bfloat16 else output
-    cmp_golden = golden.astype(np.float32) if dtype == bfloat16 else golden
+    cmp_output = output.astype(np.float32) if is_bf16 else output
+    cmp_golden = golden.astype(np.float32) if is_bf16 else golden
     isclose = np.isclose(cmp_output, cmp_golden, rtol=rtol, atol=atol, equal_nan=True)
     errors = np.sum(~isclose) + missing
     error_rate = errors / total_size if total_size > 0 else 0.0
@@ -80,13 +72,22 @@ if __name__ == "__main__":
     except ValueError:
         print(f"Invalid case_id: {sys.argv[1] if len(sys.argv) > 1 else '(none)'}")
         sys.exit(1)
-    if case_id not in case_output_specs:
-        print(f"Unknown case_id {case_id}. Available: {sorted(case_output_specs.keys())}")
+    if case_id != 0:
+        print(f"Unknown case_id {case_id}. Available: [0]")
+        sys.exit(1)
+
+    dtype_name = sys.argv[2].lower() if len(sys.argv) > 2 else "fp16"
+    if dtype_name == "bf16" and bfloat16 is None:
+        print("ERROR: bf16 verification requires the ml_dtypes package")
+        sys.exit(1)
+    if dtype_name not in DTYPE_SPECS:
+        print(f"Invalid dtype '{dtype_name}'. Available: fp16, bf16, fp32")
         sys.exit(1)
 
     output_dir = "output"
     all_pass = True
-    specs = case_output_specs[case_id]
+    dtype, rtol, atol, tol = DTYPE_SPECS[dtype_name]
+    specs = [("output", dtype, rtol, atol, tol)]
     if not specs:
         print(f"Case {case_id}: No outputs to verify (all optional) — PASS")
         sys.exit(0)
