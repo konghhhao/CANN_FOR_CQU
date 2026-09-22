@@ -152,15 +152,16 @@ def main():
                     batch = 8192//d
                     capacity = batch*d
                     scalars = (batch+7)//8*8
-                    # The fastest verified pipeline retains parameters in
-                    # source dtype and converts them per compute tile.
-                    float_params = False
-                    pipeline_ub = (4*capacity*element_bytes +
-                                   capacity*element_bytes + 2*capacity*4 +
-                                   2*d*(4 if float_params else element_bytes) +
-                                   capacity//8*4 + scalars*40)
-                    assert pipeline_ub <= 192*1024, (d, pipeline_ub)
-                    max_ub = max(max_ub, pipeline_ub)
+                    # Normal rows retain parameters in source dtype.  Large
+                    # row counts pre-expand parameters only through D=4096,
+                    # where the additional FP32 copies still fit in UB.
+                    for float_params in ([False, True] if d <= 4096 else [False]):
+                        pipeline_ub = (4*capacity*element_bytes +
+                                       capacity*element_bytes + 2*capacity*4 +
+                                       2*d*(4 if float_params else element_bytes) +
+                                       capacity//8*4 + scalars*40)
+                        assert pipeline_ub <= 192*1024, (d, float_params, pipeline_ub)
+                        max_ub = max(max_ub, pipeline_ub)
             max_ub = max(max_ub, ub)
             layouts += 1
     # Model the release/acquire protocol independently of tensor arithmetic.

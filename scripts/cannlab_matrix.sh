@@ -7,8 +7,8 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OP_NAME="add_rms_norm_bias_custom"
 MODE="${1:---quick}"
 
-if [[ $# -gt 1 || ("${MODE}" != "--quick" && "${MODE}" != "--full") ]]; then
-    echo "Usage: scripts/cannlab_matrix.sh [--quick|--full]" >&2
+if [[ $# -gt 1 || ("${MODE}" != "--quick" && "${MODE}" != "--full" && "${MODE}" != "--stress") ]]; then
+    echo "Usage: scripts/cannlab_matrix.sh [--quick|--full|--stress]" >&2
     exit 2
 fi
 
@@ -70,6 +70,14 @@ FULL_CASES=(
     "fp32 128 16384" "fp32 128 32768"
 )
 
+# Large-row cases exercise the amortized parameter path used by the costly
+# hidden-test regimes without making the normal quick/full matrices enormous.
+STRESS_CASES=(
+    "fp16 8192 2048" "fp16 8192 4096" "fp16 8192 8192"
+    "bf16 8192 2048" "bf16 8192 4096" "bf16 8192 8192"
+    "fp16 24576 4096" "bf16 24576 4096"
+)
+
 passed=0
 failed=0
 FAILED_CASES=()
@@ -85,12 +93,20 @@ run_and_record() {
     fi
 }
 
-for spec in "${QUICK_CASES[@]}"; do
-    run_and_record "${spec}"
-done
+if [[ "${MODE}" != "--stress" ]]; then
+    for spec in "${QUICK_CASES[@]}"; do
+        run_and_record "${spec}"
+    done
+fi
 
 if [[ "${MODE}" == "--full" ]]; then
     for spec in "${FULL_CASES[@]}"; do
+        run_and_record "${spec}"
+    done
+fi
+
+if [[ "${MODE}" == "--stress" ]]; then
+    for spec in "${STRESS_CASES[@]}"; do
         run_and_record "${spec}"
     done
 fi
