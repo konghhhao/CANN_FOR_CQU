@@ -149,10 +149,23 @@ def main():
                 tiny_ub = (4*d*element_bytes + 2*d*4 +
                            ((d+63)//64)*4 + 8*4)
                 assert tiny_ub <= 192*1024
+                if element_bytes == 2 and 2048 <= d <= 8192:
+                    batch = 8192//d
+                    capacity = batch*d
+                    scalars = (batch+7)//8*8
+                    # The pipeline keeps parameters in source dtype and
+                    # converts them per compute tile; see RunTypedRms.
+                    float_params = False
+                    pipeline_ub = (4*capacity*element_bytes +
+                                   capacity*element_bytes + 2*capacity*4 +
+                                   2*d*(4 if float_params else element_bytes) +
+                                   capacity//8*4 + scalars*40)
+                    assert pipeline_ub <= 192*1024, (d, pipeline_ub)
+                    max_ub = max(max_ub, pipeline_ub)
             max_ub = max(max_ub, ub)
             layouts += 1
     # Model the release/acquire protocol independently of tensor arithmetic.
-    for tiles in range(1,17):
+    for tiles in range(1,105):
         ready = [False,False]
         released = [False,False]
         ready[0] = True
@@ -174,7 +187,7 @@ def main():
             released[slot] = False
         assert not any(ready) and not any(released)
     print(f"Numerical contracts: {cases} PASS; worst mismatch fraction {max_fraction:.8f}")
-    print(f"DMA/UB layouts: {layouts} PASS; double-buffer token lifecycles: 16 PASS")
+    print(f"DMA/UB layouts: {layouts} PASS; double-buffer token lifecycles: 104 PASS")
     print(f"Maximum allocated UB: {max_ub} / {192*1024} bytes")
     print("No NPU compilation or timing is performed by this script.")
 
